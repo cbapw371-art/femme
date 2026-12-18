@@ -1,0 +1,113 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Buka vesper_dregs.zip tanpa ke root
+        run: |
+          ls -lh
+          unzip -q vesper_dregs.zip -d app
+          ls -lh app/
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+
+      - name: Tes logika game
+        working-directory: app
+        run: cargo test --lib
+
+      - name: Pasang cargo-apk
+        run: cargo install cargo-apk --locked
+
+      # ${{ env.ANDROID_NDK_LATEST_HOME }} selalu kosong karena variabel itu bawaan
+      # runner, bukan env milik workflow. Jadi NDK dicari lewat shell lalu dikirim
+      # ke langkah berikutnya lewat $GITHUB_ENV.
+      - name: Siapkan Android SDK dan NDK
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKM="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM="$(command -v sdkmanager || true)"
+          echo "SDK : $SDK"
+
+          # NDK yang valid harus punya source.properties
+          NDK=""
+          for c in "$ANDROID_NDK_LATEST_HOME" "$ANDROID_NDK_HOME" "$ANDROID_NDK_ROOT" "$ANDROID_NDK"; do
+            if [ -n "$c" ] && [ -f "$c/source.properties" ]; then NDK="$c"; break; fi
+          done
+          if [ -z "$NDK" ]; then
+            NDK="$(ls -d "$SDK"/ndk/*/ 2>/dev/null | sort -V | tail -n 1 || true)"
+            NDK="${NDK%/}"
+          fi
+          if [ -z "$NDK" ] || [ ! -f "$NDK/source.properties" ]; then
+            echo "NDK tidak ada di runner, memasang lewat sdkmanager"
+            yes | "$SDKM" --licenses > /dev/null || true
+            "$SDKM" "ndk;27.2.12479018"
+            NDK="$SDK/ndk/27.2.12479018"
+          fi
+          test -f "$NDK/source.properties"
+
+          # Platform Android harus sama dengan target_sdk_version di Cargo.toml
+          API="$(grep -E '^target_sdk_version' app/Cargo.toml | grep -oE '[0-9]+' | head -n 1 || true)"
+          API="${API:-33}"
+          if [ ! -f "$SDK/platforms/android-$API/android.jar" ]; then
+            echo "Platform android-$API tidak ada, memasang lewat sdkmanager"
+            yes | "$SDKM" --licenses > /dev/null || true
+            "$SDKM" "platforms;android-$API"
+          fi
+          if ! ls "$SDK"/build-tools/*/aapt2 > /dev/null 2>&1; then
+            echo "build-tools tidak ada, memasang lewat sdkmanager"
+            "$SDKM" "build-tools;34.0.0"
+          fi
+
+          {
+            echo "ANDROID_HOME=$SDK"
+            echo "ANDROID_NDK_ROOT=$NDK"
+            echo "ANDROID_NDK_HOME=$NDK"
+          } >> "$GITHUB_ENV"
+          echo "NDK : $NDK"
+          cat "$NDK/source.properties"
+
+      - name: Buat keystore debug
+        working-directory: app
+        run: |
+          keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey \
+            -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+
+      - name: Build APK
+        working-directory: app
+        run: cargo apk build --release --lib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VesperDregs-apk
+          path: app/target/release/apk/*.apk
+          if-no-files-found: error
+
+      - name: Rilis APK
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Vesper Dregs (build terbaru)
+          files: app/target/release/apk/*.apk
