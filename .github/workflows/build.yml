@@ -1,4 +1,3 @@
-
 name: Build APK
 on:
   workflow_dispatch:
@@ -13,56 +12,67 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Buka vesper_dregs.zip tanpa ke root
+      - name: Siapkan sumber & model dari zip (tanpa ekstrak manual)
         run: |
-          ls -lh
-          unzip -q vesper_dregs.zip -d app
-          ls -lh app/
-
+          export LC_ALL=C.UTF-8
+          Z=""
+          if [ ! -f Cargo.toml ]; then
+            Z=$(ls -1 *.zip 2>/dev/null | grep -v -i -E 'model|resource|aset|asset' | head -1 || true)
+            if [ -z "$Z" ]; then Z=$(ls -1 *.zip | head -1); fi
+            echo "Sumber game dari zip: $Z"
+            mkdir -p /tmp/src && unzip -q -o "$Z" -d /tmp/src
+            C=$(find /tmp/src -name Cargo.toml -not -path '*/target/*' | head -1)
+            if [ -z "$C" ]; then echo "Cargo.toml tidak ditemukan di $Z"; exit 1; fi
+            cp -r "$(dirname "$C")"/. .
+          fi
+          for f in *.zip; do
+            [ -f "$f" ] || continue
+            [ "$f" = "$Z" ] && continue
+            if unzip -l "$f" | grep -qi '\.pmx'; then
+              rm -rf /tmp/mdl; mkdir -p /tmp/mdl default_model
+              unzip -q -o "$f" -d /tmp/mdl
+              P=$(find /tmp/mdl -iname '*.pmx' | head -1)
+              cp -r "$(dirname "$P")"/. default_model/
+              echo "Model bawaan dari zip: $f"
+              break
+            fi
+          done
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
-
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: app
-
-      - name: Tes logika game
-        working-directory: app
+      - name: Tes logika game (host)
         run: cargo test --lib
-
+      - name: Sertakan model bawaan (folder default_model)
+        run: |
+          mkdir -p assets/model
+          if [ -d default_model ]; then cp -r default_model/. assets/model/; fi
+          (cd assets/model && find . -type f ! -name index.txt ! -name BACA_SAYA.txt | sed 's|^\./||' | sort > index.txt)
+          cat assets/model/index.txt
       - name: Pasang cargo-apk
         run: cargo install cargo-apk --locked
-
       - name: Buat keystore debug
-        working-directory: app
         run: |
           keytool -genkey -v -keystore debug.keystore -storepass android -alias androiddebugkey \
             -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-
       - name: Build APK
-        working-directory: app
         env:
           ANDROID_NDK_ROOT: ${{ env.ANDROID_NDK_LATEST_HOME }}
           ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
         run: cargo apk build --release --lib
-
       - uses: actions/upload-artifact@v4
         with:
           name: VesperDregs-apk
-          path: app/target/release/apk/*.apk
-
-      - name: Rilis APK
+          path: target/release/apk/*.apk
+      - name: Rilis APK langsung (tanpa ekstrak zip)
         if: github.ref == 'refs/heads/main'
         continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
           name: Vesper Dregs (build terbaru)
-          files: app/target/release/apk/*.apk
+          files: target/release/apk/*.apk
